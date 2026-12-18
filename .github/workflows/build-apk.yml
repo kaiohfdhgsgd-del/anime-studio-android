@@ -1,0 +1,119 @@
+name: Build and validate Anime Studio APK
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'build-source/parts/*.txt'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: anime-studio-android-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  android-apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout source archive parts
+        uses: actions/checkout@v4
+
+      - name: Reassemble Android project
+        run: |
+          set -euo pipefail
+          test -d build-source/parts
+          cat build-source/parts/part-* > "$RUNNER_TEMP/android-project.zip.b64"
+          base64 --decode "$RUNNER_TEMP/android-project.zip.b64" > "$RUNNER_TEMP/android-project.zip"
+          unzip -t "$RUNNER_TEMP/android-project.zip"
+          mkdir -p "$RUNNER_TEMP/android-project"
+          unzip -q "$RUNNER_TEMP/android-project.zip" -d "$RUNNER_TEMP/android-project"
+          echo "ANDROID_PROJECT_DIR=$RUNNER_TEMP/android-project" >> "$GITHUB_ENV"
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android 35 build tools
+        run: sdkmanager "platforms;android-35" "build-tools;35.0.0"
+
+      - name: Set up Gradle 8.7
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
+      - name: Static project checks
+        run: |
+          set -euo pipefail
+          python3 "$ANDROID_PROJECT_DIR/qa/check-project.py"
+          python3 - <<'PY'
+          from pathlib import Path
+          import os, re
+          root=Path(os.environ['ANDROID_PROJECT_DIR'])
+          html=(root/'app/src/main/assets/index.html').read_text(encoding='utf-8')
+          match=re.search(r'<script>([\s\S]*?)</script>',html)
+          if not match: raise SystemExit('Script principal não encontrado')
+          Path('/tmp/anime-studio-inline.js').write_text(match.group(1),encoding='utf-8')
+          PY
+          node --check /tmp/anime-studio-inline.js
+
+      - name: Build debug APK
+        run: gradle --no-daemon -p "$ANDROID_PROJECT_DIR" clean assembleDebug --stacktrace
+
+      - name: Verify APK signature and package structure
+        run: |
+          set -euo pipefail
+          APK="$ANDROID_PROJECT_DIR/app/build/outputs/apk/debug/app-debug.apk"
+          test -s "$APK"
+          "$ANDROID_SDK_ROOT/build-tools/35.0.0/apksigner" verify --verbose --print-certs "$APK"
+          "$ANDROID_SDK_ROOT/build-tools/35.0.0/aapt" dump badging "$APK" | tee /tmp/apk-badging.txt
+          grep -F "package: name='br.com.animestudio.pro'" /tmp/apk-badging.txt
+          python3 - "$APK" <<'PY'
+          import sys, zipfile
+          with zipfile.ZipFile(sys.argv[1]) as archive:
+              names=set(archive.namelist())
+              required={'AndroidManifest.xml','resources.arsc','classes.dex'}
+              missing=required-names
+              if missing: raise SystemExit('APK incompleto: '+', '.join(sorted(missing)))
+          print('APK ZIP structure: OK')
+          PY
+          sha256sum "$APK" > "$ANDROID_PROJECT_DIR/app/build/outputs/apk/debug/SHA256SUMS.txt"
+
+      - name: Upload signed APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: Anime-Studio-2D-PRO-4.7.0-Android-11-APK
+          path: |
+            ${{ env.ANDROID_PROJECT_DIR }}/app/build/outputs/apk/debug/app-debug.apk
+            ${{ env.ANDROID_PROJECT_DIR }}/app/build/outputs/apk/debug/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Install and launch on Android 11 emulator
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 30
+          target: google_apis
+          arch: x86_64
+          profile: pixel_2
+          disable-animations: true
+          script: |
+            set -e
+            adb install -r "$ANDROID_PROJECT_DIR/app/build/outputs/apk/debug/app-debug.apk"
+            adb shell monkey -p br.com.animestudio.pro 1
+            sleep 6
+            adb shell pidof br.com.animestudio.pro
+            adb shell dumpsys package br.com.animestudio.pro | grep -F 'versionName=4.7.0'
+            adb logcat -d -t 4000 > /tmp/anime-studio-logcat.txt
+            if grep -E 'FATAL EXCEPTION.*br.com.animestudio.pro|Process: br.com.animestudio.pro.*has died' /tmp/anime-studio-logcat.txt; then
+              echo 'O app encerrou inesperadamente no emulador.'
+              exit 1
+            fi
